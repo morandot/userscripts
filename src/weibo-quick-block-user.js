@@ -3,14 +3,17 @@
 // @name:EN      Weibo Quick Block User
 // @name:zh-CN   微博一键拉黑
 // @namespace    http://tampermonkey.net/
-// @version      1.0.5
-// @description  一键拉黑微博用户。在博主、转发者和评论者的用户名旁显示拉黑按钮。
+// @version      1.0.7
+// @description  一键拉黑微博用户。在博主、转发者、评论者及正文中@提及的用户名旁显示拉黑按钮。
 // @author       Moran
 // @homepageURL  https://github.com/morandot/userscripts
 // @supportURL   https://github.com/morandot/userscripts/issues
 // @downloadURL  https://raw.githubusercontent.com/morandot/userscripts/main/src/weibo-quick-block-user.js
 // @updateURL    https://raw.githubusercontent.com/morandot/userscripts/main/src/weibo-quick-block-user.js
 // @match        https://weibo.com/*
+// @match        https://www.weibo.com/*
+// @run-at       document-idle
+// @noframes
 // @grant        GM_addStyle
 // @license      MIT
 // @icon         https://weibo.com/favicon.ico
@@ -61,8 +64,28 @@
       }
     `);
 
-    const BLOCK_URL = "https://weibo.com/ajax/statuses/filterUser";
-    const NAME_SELECTOR = 'a[href*="/u/"]:not([data-block-added])';
+    // Relative URLs keep every request same-origin on both weibo.com and
+    // www.weibo.com (the script matches both).
+    const BLOCK_URL = "/ajax/statuses/filterUser";
+    // Profile links carry the uid (/u/<digits>); @mentions inside post bodies
+    // and comment bodies carry only the nick (/n/<nick>). Both are same-origin
+    // weibo.com links and both get block buttons; /n/ links resolve their uid
+    // lazily via /ajax/profile/info?screen_name=… on first click.
+    const NAME_SELECTOR = 'a[href*="/u/"]:not([data-block-added]), a[href*="/n/"]:not([data-block-added])';
+    const NICK_INFO_URL = "/ajax/profile/info?scene=profile&screen_name=";
+    // /n/<nick> anchors resolve their uid lazily on first click; results are
+    // cached for the lifetime of the page.
+    const nickToUid = new Map();
+    // Current (2026) comment lists render each reply as .item1/.item2 > … >
+    // div.text, where the author <a> is a direct child of .text and the body
+    // lives in a sibling <span>. The legacy div[data-comment-id] markup is
+    // gone from the feed, so comment items are treated as whitelists: only
+    // the author link gets a block button; avatar links and @mentions inside
+    // the comment body are skipped.
+    const COMMENT_ITEM_SELECTOR = ".item1, .item2";
+    const COMMENT_AUTHOR_PARENT = "div.text";
+    // Older comment markup, still used on some weibo pages/modals.
+    const LEGACY_COMMENT_BODY = 'div[data-comment-id] span[class*="cmt_text"]';
     let myUid = "";
     let injectScheduled = false;
     const pendingRoots = new Set();
@@ -80,6 +103,73 @@
 
       const uidFromDigits = normalized.match(/^\d+$/);
       return uidFromDigits ? uidFromDigits[0] : "";
+    }
+
+    // Get the uid a profile anchor points at, or null when the anchor is a
+    // /n/<nick> mention whose uid must be resolved on click.
+    function anchorUid(a) {
+      let parsedUrl = null;
+      try {
+        parsedUrl = new URL(a.href);
+      } catch (e) {
+        return null;
+      }
+      if (parsedUrl.origin !== window.location.origin) {
+        return null;
+      }
+      const uidMatch = parsedUrl.pathname.match(/^\/u\/(\d+)/);
+      if (uidMatch) {
+        return uidMatch[1];
+      }
+      const nickMatch = parsedUrl.pathname.match(/^\/n\/(.+)$/);
+      if (nickMatch) {
+        const nick = safeDecodeNick(nickMatch[1]);
+        return (nick && nickToUid.get(nick)) || null;
+      }
+      return null;
+    }
+
+    // Malformed percent-encoding in a hand-written href must not throw
+    // (URIError) and break the whole injection batch.
+    function safeDecodeNick(raw) {
+      try {
+        return decodeURIComponent(raw);
+      } catch (e) {
+        return null;
+      }
+    }
+
+    // Resolve a /n/<nick> anchor to a uid on click (cached). Returns null when
+    // the nick does not exist or the lookup fails.
+    async function resolveNickUid(a) {
+      const nickMatch = new URL(a.href).pathname.match(/^\/n\/(.+)$/);
+      if (!nickMatch) {
+        return null;
+      }
+      const nick = safeDecodeNick(nickMatch[1]);
+      if (!nick) {
+        return null;
+      }
+      if (nickToUid.has(nick)) {
+        return nickToUid.get(nick);
+      }
+
+      const res = await fetch(NICK_INFO_URL + encodeURIComponent(nick), {
+        credentials: "same-origin",
+        headers: { "x-requested-with": "XMLHttpRequest" },
+      });
+      if (!res.ok) {
+        throw new Error("Unexpected HTTP status " + res.status);
+      }
+      const data = await res.json();
+      // Missing nick: {"user":{},"message":"该昵称当前没有人使用","abnormal":true,"ok":1}
+      const uid = data && data.ok === 1 && data.user && data.user.idstr ? String(data.user.idstr)
+        : (data && data.ok === 1 && data.data && data.data.user && data.data.user.idstr ? String(data.data.user.idstr) : "");
+      if (!uid) {
+        return null;
+      }
+      nickToUid.set(nick, uid);
+      return uid;
     }
 
     function getMyUid() {
@@ -149,7 +239,12 @@
         }
 
         const data = await res.json();
-        if (data.ok === 1 && (data.result === "true" || data.result === true)) {
+        // ok === 1 is the authoritative success flag (verified against the live
+        // API: block returns result:"true", unblock returns result:true).
+        // Treat a missing result field as success; only an explicit false-ish
+        // result counts as failure, so contract changes degrade gracefully.
+        const blocked = data.ok === 1 && data.result !== false && data.result !== "false";
+        if (blocked) {
           setButtonState(btn, "已拉黑", "blocked");
         } else {
           setButtonState(btn, "失败", "error");
@@ -184,21 +279,38 @@
 
     function injectButtons(root) {
       const nameNodes = collectNameNodes(root);
+      // Snapshot at inject time; the click handler re-checks via getMyUid().
       const currentMyUid = getMyUid();
 
       nameNodes.forEach(a => {
-        if (a.innerText.trim() === '' && a.querySelector('img')) {
+        // Icon-only or empty anchors (avatar <img>, inline <svg>, icon <i>, …)
+        // have no text to label the button with, so skip them entirely.
+        // SVGAnchorElement lacks innerText, hence the fallback chain.
+        const label = a.innerText || a.textContent || "";
+        if (label.trim() === '') {
           a.setAttribute("data-block-added", "true");
           return;
         }
 
-        const uidMatch = a.href.match(/\/u\/(\d+)/);
-        if (!uidMatch) {
+        // Only same-origin profile links may be blocked: /u/<uid> anchors
+        // carry the uid directly; /n/<nick> mention anchors resolve it on
+        // click. External sites whose path merely contains /u/<digits> or
+        // /n/<word> are rejected instead of getting a live block button.
+        let parsedUrl = null;
+        try {
+          parsedUrl = new URL(a.href);
+        } catch (e) {
+          parsedUrl = null;
+        }
+        const isProfileLink = parsedUrl && parsedUrl.origin === window.location.origin &&
+          (/^\/u\/(\d+)$/.test(parsedUrl.pathname) || /^\/n\/(.+)$/.test(parsedUrl.pathname));
+        if (!parsedUrl || !isProfileLink) {
+          a.setAttribute("data-block-added", "true");
           return;
         }
-        const uid = uidMatch[1];
+        const uid = anchorUid(a);
 
-        if (currentMyUid && uid === currentMyUid) {
+        if (currentMyUid && uid && uid === currentMyUid) {
           a.setAttribute("data-block-added", "true");
           return;
         }
@@ -208,8 +320,15 @@
           return;
         }
 
-        const inCommentText = a.closest('div[data-comment-id] span[class*="cmt_text"]');
-        if (inCommentText) {
+        // Comment items: only the author link (direct child of div.text)
+        // gets a button. Avatar links and @mentions inside the comment body
+        // are skipped. Legacy comment markup is also excluded.
+        const inCommentItem = a.closest(COMMENT_ITEM_SELECTOR);
+        if (inCommentItem && !a.parentElement.matches(COMMENT_AUTHOR_PARENT)) {
+          a.setAttribute("data-block-added", "true");
+          return;
+        }
+        if (a.closest(LEGACY_COMMENT_BODY)) {
           a.setAttribute("data-block-added", "true");
           return;
         }
@@ -218,13 +337,40 @@
         btn.type = "button";
         btn.textContent = "拉黑";
         btn.className = "weibo-block-btn";
-        btn.setAttribute("aria-label", "拉黑用户 " + a.innerText.trim());
+        btn.setAttribute("aria-label", "拉黑用户 " + label.trim());
         btn.addEventListener("click", e => {
           e.preventDefault();
           e.stopPropagation();
-          if (!btn.disabled) {
-            blockUser(uid, btn);
+          if (btn.disabled) {
+            return;
           }
+          const anchor = a;
+          // /u/ anchors know their uid up front; /n/ anchors resolve it first.
+          const knownUid = anchorUid(anchor);
+          if (knownUid) {
+            blockUser(knownUid, btn);
+            return;
+          }
+          setButtonState(btn, "解析中...", "loading");
+          resolveNickUid(anchor)
+            .then(resolvedUid => {
+              if (!resolvedUid) {
+                setButtonState(btn, "用户不存在", "error");
+                return;
+              }
+              // Re-check at click time: the closure's uid snapshot may predate
+              // login, and the resolved nick can belong to the user themself.
+              const nowMyUid = getMyUid();
+              if (nowMyUid && resolvedUid === nowMyUid) {
+                setButtonState(btn, "自己", "blocked");
+                return;
+              }
+              return blockUser(resolvedUid, btn);
+            })
+            .catch(err => {
+              console.error("[weibo-block] Nick resolution failed:", err);
+              setButtonState(btn, "出错", "error");
+            });
         });
 
         a.setAttribute("data-block-added", "true");
