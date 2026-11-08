@@ -5,6 +5,7 @@
 // @namespace    http://tampermonkey.net/
 // @version      1.0.7
 // @description  一键拉黑微博用户。在博主、转发者、评论者及正文中@提及的用户名旁显示拉黑按钮。
+// @description:EN  One-click block Weibo users. Adds a block button next to post authors, reposters, commenters, and @mentions in post bodies.
 // @author       Moran
 // @homepageURL  https://github.com/morandot/userscripts
 // @supportURL   https://github.com/morandot/userscripts/issues
