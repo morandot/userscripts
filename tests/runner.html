@@ -26,13 +26,13 @@
 <body>
 <h1>微博一键拉黑 · 测试运行器</h1>
 <div class="sub">
-  三个 Seam:A 注入守卫 · B 拉黑契约/状态机 · C 昵称解析。
+  四个 Seam:A 注入守卫 · B 拉黑契约/状态机 · C 昵称解析 · D 队列与根节点扫描。
   fetch/网络层为 stub,DOM 为真实浏览器引擎。
   测试加载的脚本版本在右上角切换。
 </div>
 <div id="controls">
   <button id="run">运行全部</button>
-  <label><input type="radio" name="src" value="local" checked> 本地 src/(1.0.7)</label>
+  <label><input type="radio" name="src" value="local" checked> 本地 src/(1.5.0)</label>
   <label><input type="radio" name="src" value="v105"> GitHub 1.0.5(红对照)</label>
   <span id="src-label"></span>
 </div>

@@ -9,7 +9,7 @@
 //   Seam C — nick resolution (/n/ → uid lazy resolve, cache, error paths)
 //
 // Discriminative power: the suite must FAIL against published 1.0.5 (known
-// bugs) and PASS against local src/ (1.0.7). Tests are specifications of
+// bugs) and PASS against local src/ (1.5.0 queue-sync build). Tests are specifications of
 // user-visible behavior, not of internal structure.
 
 (() => {
@@ -19,6 +19,7 @@
     local: "../src/weibo-quick-block-user.js",
     v105: "https://update.greasyfork.org/scripts/553542/%E5%BE%AE%E5%8D%9A%E4%B8%80%E9%94%AE%E6%8B%89%E9%BB%91.user.js",
   };
+  const QUEUE_KEY = "wb_block_queue_v1";
   // The userscript's same-origin guard compares anchor origins against the
   // iframe's window.location.origin. The iframe is served from the local test
   // server, so test anchors are built from that origin to represent same-site
@@ -48,7 +49,8 @@
   // Creates a fresh iframe with the stub API + helpers installed, loads the
   // selected userscript inside it, and returns { win, doc, api } where api is
   // the test-facing surface (addCard, btnOf, clickBtn, apiCalls, setMode).
-  async function createSandbox(mode) {
+  async function createSandbox(mode, opts) {
+    const searchMode = !!(opts && opts.searchMode);
     const iframe = document.createElement("iframe");
     iframe.id = "sandbox-" + Date.now() + "-" + Math.random().toString(36).slice(2);
     iframe.style.cssText = "width:900px;height:200px;border:1px solid #ccc;display:block;margin-bottom:6px;";
@@ -77,17 +79,18 @@
       apiLog.push({ url: u, method: (init && init.method) || "GET", body: init && init.body });
       if (u.includes("/ajax/profile/info")) {
         if (modeFlag.value === "nick-http418") return { ok: false, status: 418, json: async () => ({}) };
-        const m = u.match(/screen_name=([^&]+)/);
+        const m = u.match(/screen_name=([^&]+)/) || u.match(/custom=([^&]+)/);
         const nick = m ? decodeURIComponent(m[1]) : "";
         const rec = nickDB[nick];
         if (!rec) return { ok: true, status: 200, json: async () => ({ ok: 1, user: {}, message: "该昵称当前没有人使用", abnormal: true }) };
         return { ok: true, status: 200, json: async () => ({ ok: 1, data: { user: { idstr: rec, screen_name: nick } } }) };
       }
-      if (u.includes("filterUser")) {
+      if (u.includes("/ajax/statuses/filterUser")) {
         if (modeFlag.value === "http418") return { ok: false, status: 418, json: async () => ({}) };
         if (modeFlag.value === "okOnly") return { ok: true, status: 200, json: async () => ({ ok: 1 }) };
         if (modeFlag.value === "resultFalse") return { ok: true, status: 200, json: async () => ({ ok: 1, result: "false" }) };
         if (modeFlag.value === "badJson") return { ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected token"); } };
+        if (modeFlag.value === "fakeSuccess") return { ok: true, status: 200, json: async () => ({ code: 100000 }) };
         return { ok: true, status: 200, json: async () => ({ ok: 1, result: "true" }) };
       }
       return { ok: true, status: 200, json: async () => ({}) };
@@ -102,10 +105,41 @@
       s.textContent = css;
       doc.head.appendChild(s);
     };
+    const gmStore = new Map();
+    win.GM_getValue = (key, def) => gmStore.has(key) ? gmStore.get(key) : (def === undefined ? undefined : def);
+    win.GM_setValue = (key, value) => { gmStore.set(key, value); };
+    win.GM_cookie = { list: () => {} };
+    win.GM_xmlhttpRequest = (opts) => {
+      const u = String(opts.url || "");
+      apiLog.push({ url: u, method: opts.method || "GET", body: opts.data });
+      if (u.includes("/ajax/statuses/filterUser")) {
+        if (modeFlag.value === "http418") { opts.onload({ status: 418, responseText: "{}" }); return; }
+        if (modeFlag.value === "fakeSuccess") { opts.onload({ status: 200, responseText: JSON.stringify({ code: 100000 }) }); return; }
+        if (modeFlag.value === "resultFalse") { opts.onload({ status: 200, responseText: JSON.stringify({ ok: 1, result: "false" }) }); return; }
+        if (modeFlag.value === "okOnly") { opts.onload({ status: 200, responseText: JSON.stringify({ ok: 1 }) }); return; }
+        if (modeFlag.value === "badJson") { opts.onload({ status: 200, responseText: "not-json" }); return; }
+        opts.onload({ status: 200, responseText: JSON.stringify({ ok: 1, result: "true" }) });
+        return;
+      }
+      if (u.includes("/ajax/profile/info")) {
+        const m = u.match(/[?&](?:custom|screen_name)=([^&]+)/);
+        const name = m ? decodeURIComponent(m[1]) : "";
+        const rec = nickDB[name];
+        if (!rec) { opts.onload({ status: 200, responseText: JSON.stringify({ ok: 1, user: {} }) }); return; }
+        opts.onload({ status: 200, responseText: JSON.stringify({ ok: 1, data: { user: { idstr: rec } } }) });
+        return;
+      }
+      if (opts.onerror) opts.onerror();
+    };
     // Script reads uid from body dataset (works without $CONFIG).
     doc.body.dataset.uid = MY_UID;
 
-    // Load + eval the userscript inside the iframe realm.
+    // Load + eval the userscript inside the iframe realm. Search-mode
+    // tests first rewrite the sandbox URL to ?wbs=search so the script's
+    // IS_SEARCH override fires on localhost.
+    if (searchMode) {
+      try { win.history.replaceState(null, "", win.location.pathname + "?wbs=search"); } catch { /* same-origin in harness */ }
+    }
     const res = await nativeFetch(SCRIPTS[mode] + "?t=" + Date.now(), { cache: "no-store" });
     const src = await res.text();
     win.eval(src);
@@ -143,6 +177,31 @@
       nickUrl(nick) { return "/n/" + encodeURIComponent(nick); },
       removeBodyUid() { delete doc.body.dataset.uid; },
       setBodyUid() { doc.body.dataset.uid = MY_UID; },
+      addDirectAnchor(id, html) {
+        const holder = doc.createElement("div");
+        holder.innerHTML = html;
+        const anchor = holder.querySelector("a");
+        doc.getElementById("cards").appendChild(anchor);
+        anchor.id = id + "-a";
+        return anchor;
+      },
+      directBtn(id) {
+        const a = doc.querySelector("#" + id + "-a");
+        if (!a) return null;
+        const b = a.nextElementSibling;
+        return (b && b.classList.contains("weibo-block-btn")) ? b : null;
+      },
+      queue() {
+        try { return JSON.parse(win.GM_getValue(QUEUE_KEY, "") || "[]"); } catch { return ["<unparsable>"]; }
+      },
+      setQueue(arr) { win.GM_setValue(QUEUE_KEY, JSON.stringify(arr)); },
+      targets() {
+        try { return JSON.parse(win.GM_getValue("wb_harrr_wfxyy_targets_v1", "") || "{}"); } catch { return { "<unparsable>": 1 }; }
+      },
+      setTarget(target, uid) {
+        const obj = this.targets(); obj[target] = uid;
+        win.GM_setValue("wb_harrr_wfxyy_targets_v1", JSON.stringify(obj));
+      },
       async settle(ms) { await wait(ms); },
     };
     return api;
@@ -153,11 +212,11 @@
     if (iframe && iframe.parentNode) iframe.parentNode.removeChild(iframe);
   }
 
-  async function test(name, fn) {
+  async function test(name, fn, opts) {
     const mode = currentSourceMode();
     let api = null;
     try {
-      api = await createSandbox(mode);
+      api = await createSandbox(mode, opts);
       await fn(api);
       results.push({ name, pass: true, error: null });
     } catch (e) {
@@ -244,8 +303,8 @@
       await t.settle(200);
       assertEq(t.btnState("b1").text, "已拉黑");
       assertEq(t.btnState("b1").disabled, true);
-      const calls = t.apiCalls("filterUser");
-      assertEq(calls.length, 1, "应恰好 1 次 filterUser");
+      const calls = t.apiCalls("/ajax/statuses/filterUser");
+      assertEq(calls.length, 1, "应恰好 1 次 /ajax/statuses/filterUser");
       assertEq(calls[0].method, "POST");
       const sent = JSON.parse(calls[0].body);
       assertEq(sent.uid, "1111111111", "uid 应来自锚点");
@@ -269,6 +328,7 @@
       await t.settle(200);
       assertEq(t.btnState("b3").text, "失败");
       assertEq(t.btnState("b3").disabled, false, "失败后按钮应可重试");
+      assertEq(JSON.stringify(t.queue()), JSON.stringify(["1111111113"]), "失败应保留在本地队列待重试");
     });
 
     await test("B4 · HTTP 418 → 出错且可重试", async (t) => {
@@ -279,6 +339,7 @@
       await t.settle(200);
       assertEq(t.btnState("b4").text, "出错");
       assertEq(t.btnState("b4").disabled, false);
+      assertEq(JSON.stringify(t.queue()), JSON.stringify(["1111111114"]), "出错应保留在本地队列待重试");
     });
 
     await test("B5 · 非 JSON 响应 → 出错", async (t) => {
@@ -288,6 +349,7 @@
       t.clickBtn("b5");
       await t.settle(200);
       assertEq(t.btnState("b5").text, "出错");
+      assertEq(JSON.stringify(t.queue()), JSON.stringify(["1111111115"]), "非 JSON 错误应保留在本地队列待重试");
     });
 
     await test("B6 · 状态机流转:默认→处理中→已拉黑,期间禁用", async (t) => {
@@ -301,6 +363,30 @@
       assertEq(b.disabled, true, "处理中应禁用");
       await t.settle(200);
       assertEq(b.textContent, "已拉黑");
+    });
+
+    await test("B7 · {code:100000} 假成功不得判已拉黑(保留队列)", async (t) => {
+      t.addCard("b7", '<a href="' + t.origin + '/u/1111111117">假成功</a>');
+      await t.settle(80);
+      t.setMode("fakeSuccess");
+      t.clickBtn("b7");
+      await t.settle(250);
+      assert(t.btnState("b7").text !== "已拉黑", "假成功信封不得进入已拉黑");
+      assertEq(t.btnState("b7").text, "失败");
+      assertEq(t.btnState("b7").disabled, false, "假成功后按钮应可重试");
+      assertEq(JSON.stringify(t.queue()), JSON.stringify(["1111111117"]), "假成功后 uid 必须保留在队列");
+      assertEq(t.apiCalls("/ajax/user/block").length, 0, "不得请求不存在的 /ajax/user/block 假成功端点");
+      assertEq(t.apiCalls("/ajax/statuses/filterUser").length, 1, "只应尝试 1 次官方 filterUser 接口");
+    });
+
+    await test("B8 · 成功后 uid 出队", async (t) => {
+      t.setQueue(["1111111118"]);
+      t.addCard("b8", '<a href="' + t.origin + '/u/1111111118">已入队用户</a>');
+      await t.settle(80);
+      t.clickBtn("b8");
+      await t.settle(250);
+      assertEq(t.btnState("b8").text, "已拉黑");
+      assertEq(JSON.stringify(t.queue()), JSON.stringify([]), "成功应从队列移除");
     });
   };
 
@@ -323,7 +409,7 @@
       const info = t.apiCalls("profile/info");
       assertEq(info.length, 1, "应恰好 1 次 profile/info");
       assert(info[0].url.includes("screen_name=%E5%94%90%E4%B8%8D%E9%97%BB"), "screen_name 参数应为编码昵称");
-      const block = t.apiCalls("filterUser");
+      const block = t.apiCalls("/ajax/statuses/filterUser");
       assertEq(block.length, 1);
       assertEq(JSON.parse(block[0].body).uid, "1800591743", "拉黑 uid 应来自解析结果");
     });
@@ -348,7 +434,7 @@
       t.clickBtn("c4");
       await t.settle(250);
       assertEq(t.btnState("c4").text, "用户不存在");
-      assertEq(t.apiCalls("filterUser").length, 0, "不应发拉黑请求");
+      assertEq(t.apiCalls("/ajax/statuses/filterUser").length, 0, "不应发拉黑请求");
     });
 
     await test("C5 · 解析到自己 → 自己,不发拉黑(点击时现查)", async (t) => {
@@ -360,7 +446,7 @@
       t.clickBtn("c5");
       await t.settle(250);
       assertEq(t.btnState("c5").text, "自己", "解析到自己必须拦截");
-      assertEq(t.apiCalls("filterUser").length, 0);
+      assertEq(t.apiCalls("/ajax/statuses/filterUser").length, 0);
     });
 
     await test("C6 · 解析接口 HTTP 418 → 出错", async (t) => {
@@ -370,6 +456,58 @@
       t.clickBtn("c6");
       await t.settle(250);
       assertEq(t.btnState("c6").text, "出错");
+    });
+
+    await test("C7 · custom: 解析到自己 \u2192 自己,不入队不发拉黑", async (t) => {
+      t.removeBodyUid();
+      t.addCard("c7", '<div class="card"><div class="info"><a class="name" href="' + t.origin + '/我自己昵称">我自己</a></div></div>');
+      await t.settle(80);
+      assert(t.btnOf("c7"), "custom 链接应先注入按钮,点击时再复查");
+      t.setBodyUid();
+      t.clickBtn("c7");
+      await t.settle(300);
+      assertEq(t.btnState("c7").text, "自己", "custom 解析到自己必须拦截");
+      assertEq(t.apiCalls("/ajax/statuses/filterUser").length, 0, "不应发拉黑请求");
+      assertEq(JSON.stringify(t.queue()), JSON.stringify([]), "不应把自己写入队列");
+    });
+  };
+
+  // ---------------------------------------------------------------- Seam E
+
+  const seamE = async () => {
+    await test("E1 · nick 目标已入队后刷新仍隐藏卡片(持久目标映射)", async (t) => {
+      t.setTarget("nick:唐不闻", "1800591743");
+      t.setQueue(["1800591743"]);
+      t.addCard("e1", '<a href="' + t.nickUrl("唐不闻") + '">@唐不闻</a>');
+      await t.settle(120);
+      assert(!t.doc.querySelector("#e1 a"), "已入队 nick 目标刷新后整卡应被隐藏");
+    }, { searchMode: true });
+
+    await test("E2 · custom 目标已入队后刷新仍隐藏卡片(持久目标映射)", async (t) => {
+      t.setTarget("custom:光头风月", "1652802802");
+      t.setQueue(["1652802802"]);
+      t.addCard("e2", '<div class="card"><div class="info"><a class="name" href="' + t.origin + '/光头风月">光头风月</a></div></div>');
+      await t.settle(120);
+      assert(!t.doc.querySelector("#e2 a"), "已入队 custom 目标刷新后整卡应被隐藏");
+    }, { searchMode: true });
+  };
+
+  // ---------------------------------------------------------------- Seam D
+
+  const seamD = async () => {
+    await test("D1 · MutationObserver 直接新增锚点本身要扫描", async (t) => {
+      t.addDirectAnchor("d1", '<a href="' + t.origin + '/u/2222222223">直接新增</a>');
+      await t.settle(120);
+      assert(t.directBtn("d1"), "直接插入的锚点本身应有按钮(root.matches)");
+    });
+
+    await test("D2 · 队列种子不被注入改动", async (t) => {
+      t.setQueue(["3333333333", "4444444444"]);
+      assertEq(JSON.stringify(t.queue()), JSON.stringify(["3333333333", "4444444444"]));
+      t.addCard("d2", '<a href="' + t.origin + '/u/5555555555">未入队</a>');
+      await t.settle(80);
+      assert(t.btnOf("d2"), "未入队用户应有按钮");
+      assertEq(JSON.stringify(t.queue()), JSON.stringify(["3333333333", "4444444444"]), "注入不应改动队列");
     });
   };
 
@@ -384,7 +522,7 @@
     const runBtn = document.getElementById("run");
     const radios = [...document.querySelectorAll('input[name="src"]')];
     const mode = currentSourceMode();
-    srcLabel.textContent = "脚本源:" + (mode === "local" ? "本地 src/(1.0.7)" : "greasyfork 1.0.5");
+    srcLabel.textContent = "脚本源:" + (mode === "local" ? "本地 src/(1.5.0)" : "greasyfork 1.0.5");
     box.innerHTML = "";
     document.getElementById("summary").textContent = "运行中…";
     runBtn.disabled = true;
@@ -394,6 +532,8 @@
       await seamA();
       await seamB();
       await seamC();
+      await seamD();
+      await seamE();
     } finally {
       document.getElementById("host").innerHTML = "";
       runBtn.disabled = false;
@@ -417,7 +557,7 @@
     }
     const sm = document.getElementById("summary");
     sm.innerHTML = '<span class="' + (fail ? "fail" : "pass") + '">' + pass + " 通过 / " + fail + " 失败</span>" +
-      ' <span style="font-weight:400;color:gray">· 源:' + (mode === "local" ? "1.0.7" : "1.0.5") + "</span>";
+      ' <span style="font-weight:400;color:gray">· 源:' + (mode === "local" ? "1.5.0" : "1.0.5") + "</span>";
   }
 
   document.getElementById("run").addEventListener("click", () => { runAll().catch(e => alert(e.message)); });
