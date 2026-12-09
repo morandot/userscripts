@@ -84,20 +84,12 @@
         if (!rec) return { ok: true, status: 200, json: async () => ({ ok: 1, user: {}, message: "该昵称当前没有人使用", abnormal: true }) };
         return { ok: true, status: 200, json: async () => ({ ok: 1, data: { user: { idstr: rec, screen_name: nick } } }) };
       }
-      if (u.includes("/ajax/user/block")) {
+      if (u.includes("/ajax/statuses/filterUser")) {
         if (modeFlag.value === "http418") return { ok: false, status: 418, json: async () => ({}) };
         if (modeFlag.value === "okOnly") return { ok: true, status: 200, json: async () => ({ ok: 1 }) };
         if (modeFlag.value === "resultFalse") return { ok: true, status: 200, json: async () => ({ ok: 1, result: "false" }) };
         if (modeFlag.value === "badJson") return { ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected token"); } };
         if (modeFlag.value === "fakeSuccess") return { ok: true, status: 200, json: async () => ({ code: 100000 }) };
-        return { ok: true, status: 200, json: async () => ({ ok: 1, result: "true" }) };
-      }
-      if (u.includes("filterUser")) {
-        if (modeFlag.value === "fakeSuccess") return { ok: true, status: 200, json: async () => ({ code: 100000 }) };
-        if (modeFlag.value === "http418") return { ok: false, status: 418, json: async () => ({}) };
-        if (modeFlag.value === "okOnly") return { ok: true, status: 200, json: async () => ({ ok: 1 }) };
-        if (modeFlag.value === "resultFalse") return { ok: true, status: 200, json: async () => ({ ok: 1, result: "false" }) };
-        if (modeFlag.value === "badJson") return { ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected token"); } };
         return { ok: true, status: 200, json: async () => ({ ok: 1, result: "true" }) };
       }
       return { ok: true, status: 200, json: async () => ({}) };
@@ -119,7 +111,7 @@
     win.GM_xmlhttpRequest = (opts) => {
       const u = String(opts.url || "");
       apiLog.push({ url: u, method: opts.method || "GET", body: opts.data });
-      if (u.includes("/ajax/user/block")) {
+      if (u.includes("/ajax/statuses/filterUser")) {
         if (modeFlag.value === "http418") { opts.onload({ status: 418, responseText: "{}" }); return; }
         if (modeFlag.value === "fakeSuccess") { opts.onload({ status: 200, responseText: JSON.stringify({ code: 100000 }) }); return; }
         if (modeFlag.value === "resultFalse") { opts.onload({ status: 200, responseText: JSON.stringify({ ok: 1, result: "false" }) }); return; }
@@ -298,8 +290,8 @@
       await t.settle(200);
       assertEq(t.btnState("b1").text, "已拉黑");
       assertEq(t.btnState("b1").disabled, true);
-      const calls = t.apiCalls("/ajax/user/block");
-      assertEq(calls.length, 1, "应恰好 1 次 /ajax/user/block");
+      const calls = t.apiCalls("/ajax/statuses/filterUser");
+      assertEq(calls.length, 1, "应恰好 1 次 /ajax/statuses/filterUser");
       assertEq(calls[0].method, "POST");
       const sent = JSON.parse(calls[0].body);
       assertEq(sent.uid, "1111111111", "uid 应来自锚点");
@@ -370,8 +362,8 @@
       assertEq(t.btnState("b7").text, "失败");
       assertEq(t.btnState("b7").disabled, false, "假成功后按钮应可重试");
       assertEq(JSON.stringify(t.queue()), JSON.stringify(["1111111117"]), "假成功后 uid 必须保留在队列");
-      assertEq(t.apiCalls("filterUser").length, 0, "不得回退到旧 filterUser 假成功接口");
-      assertEq(t.apiCalls("/ajax/user/block").length, 1, "只应尝试 1 次官方接口");
+      assertEq(t.apiCalls("/ajax/user/block").length, 0, "不得请求不存在的 /ajax/user/block 假成功端点");
+      assertEq(t.apiCalls("/ajax/statuses/filterUser").length, 1, "只应尝试 1 次官方 filterUser 接口");
     });
 
     await test("B8 · 成功后 uid 出队", async (t) => {
@@ -404,7 +396,7 @@
       const info = t.apiCalls("profile/info");
       assertEq(info.length, 1, "应恰好 1 次 profile/info");
       assert(info[0].url.includes("screen_name=%E5%94%90%E4%B8%8D%E9%97%BB"), "screen_name 参数应为编码昵称");
-      const block = t.apiCalls("/ajax/user/block");
+      const block = t.apiCalls("/ajax/statuses/filterUser");
       assertEq(block.length, 1);
       assertEq(JSON.parse(block[0].body).uid, "1800591743", "拉黑 uid 应来自解析结果");
     });
@@ -429,7 +421,7 @@
       t.clickBtn("c4");
       await t.settle(250);
       assertEq(t.btnState("c4").text, "用户不存在");
-      assertEq(t.apiCalls("/ajax/user/block").length, 0, "不应发拉黑请求");
+      assertEq(t.apiCalls("/ajax/statuses/filterUser").length, 0, "不应发拉黑请求");
     });
 
     await test("C5 · 解析到自己 → 自己,不发拉黑(点击时现查)", async (t) => {
@@ -441,7 +433,7 @@
       t.clickBtn("c5");
       await t.settle(250);
       assertEq(t.btnState("c5").text, "自己", "解析到自己必须拦截");
-      assertEq(t.apiCalls("/ajax/user/block").length, 0);
+      assertEq(t.apiCalls("/ajax/statuses/filterUser").length, 0);
     });
 
     await test("C6 · 解析接口 HTTP 418 → 出错", async (t) => {
@@ -462,7 +454,7 @@
       t.clickBtn("c7");
       await t.settle(300);
       assertEq(t.btnState("c7").text, "自己", "custom 解析到自己必须拦截");
-      assertEq(t.apiCalls("/ajax/user/block").length, 0, "不应发拉黑请求");
+      assertEq(t.apiCalls("/ajax/statuses/filterUser").length, 0, "不应发拉黑请求");
       assertEq(JSON.stringify(t.queue()), JSON.stringify([]), "不应把自己写入队列");
     });
   };

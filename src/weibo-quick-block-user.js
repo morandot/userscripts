@@ -4,8 +4,8 @@
 // @name:zh-CN   微博一键拉黑
 // @namespace    http://tampermonkey.net/
 // @version      1.5.0
-// @description  一键拉黑微博用户。在博主、转发者、评论者及正文中@提及的用户名旁显示拉黑按钮。s.weibo.com 搜索页：点击拉黑 = 本地记录 UID + 立即移除整张卡片；回到微博主页自动批量调用官方接口生效。完美兼容 weibo.com / www.weibo.com / s.weibo.com。
-// @description:EN  One-click block Weibo users. Adds a block button next to post authors, reposters, commenters, and @mentions in post bodies. On s.weibo.com search pages the click records the UID locally and hides the card; returning to weibo.com syncs the queue through the official block API.
+// @description  一键拉黑微博用户。在博主、转发者、评论者及正文中@提及的用户名旁显示拉黑按钮。s.weibo.com 搜索页：点击拉黑 = 本地记录 UID + 立即移除整张卡片；回到微博主页自动批量调用官方 filterUser 接口生效。完美兼容 weibo.com / www.weibo.com / s.weibo.com。
+// @description:EN  One-click block Weibo users. Adds a block button next to post authors, reposters, commenters, and @mentions in post bodies. On s.weibo.com search pages the click records the UID locally and hides the card; returning to weibo.com syncs the queue through the official filterUser API.
 // @author       Moran
 // @homepageURL  https://github.com/morandot/userscripts
 // @supportURL   https://github.com/morandot/userscripts/issues
@@ -92,8 +92,11 @@
   const IS_MAIN = !IS_SEARCH;
   const WEIBO_HOSTS = ['weibo.com', 'www.weibo.com', 's.weibo.com'];
 
-  const BLOCK_URL = "/ajax/user/block";
-  const BLOCK_URL_ABS = "https://weibo.com/ajax/user/block";
+  // Verified against the live frontend bundle (2026-12): the official
+  // shield action posts to /ajax/statuses/filterUser; /ajax/user/block
+  // answers with an HTML 404 page on weibo.com.
+  const BLOCK_URL = "/ajax/statuses/filterUser";
+  const BLOCK_URL_ABS = "https://weibo.com/ajax/statuses/filterUser";
   const NICK_INFO_URL = "/ajax/profile/info?scene=profile&screen_name=";
   const NICK_INFO_URL_ABS = "https://weibo.com/ajax/profile/info?scene=profile&screen_name=";
   const CUSTOM_INFO_URL_ABS = "https://weibo.com/ajax/profile/info?custom=";
