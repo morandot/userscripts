@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>微博一键拉黑 · 测试运行器</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.6 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; padding: 24px; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .sub { color: gray; margin-bottom: 16px; font-size: 12px; }
+  #controls { margin-bottom: 16px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  button { padding: 4px 14px; cursor: pointer; }
+  #src-label { font-size: 12px; color: gray; }
+  #summary { margin: 12px 0; font-weight: 600; }
+  .pass { color: #52c41a; }
+  .fail { color: #ff4d4f; }
+  details { margin: 4px 0; }
+  summary { cursor: pointer; font-family: ui-monospace, monospace; font-size: 13px; }
+  summary .tag { display: inline-block; width: 42px; font-weight: 700; }
+  summary .tag.PASS { color: #52c41a; }
+  summary .tag.FAIL { color: #ff4d4f; }
+  pre { background: rgba(127,127,127,.12); padding: 8px 10px; border-radius: 6px; overflow: auto; max-height: 300px; font-size: 12px; }
+  #host { display: none; }
+</style>
+</head>
+<body>
+<h1>微博一键拉黑 · 测试运行器</h1>
+<div class="sub">
+  四个 Seam:A 注入守卫 · B 拉黑契约/状态机 · C 昵称解析 · D 队列与根节点扫描。
+  fetch/网络层为 stub,DOM 为真实浏览器引擎。
+  测试加载的脚本版本在右上角切换。
+</div>
+<div id="controls">
+  <button id="run">运行全部</button>
+  <label><input type="radio" name="src" value="local" checked> 本地 src/(1.5.0)</label>
+  <label><input type="radio" name="src" value="v105"> GitHub 1.0.5(红对照)</label>
+  <span id="src-label"></span>
+</div>
+<div id="summary">尚未运行</div>
+<div id="results"></div>
+<div id="host"></div>
+
+<script src="runner.js"></script>
+</body>
+</html>
