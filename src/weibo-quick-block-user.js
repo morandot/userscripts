@@ -88,7 +88,11 @@
     }
   `);
 
-  const IS_SEARCH = location.hostname === 's.weibo.com';
+  // Userscript managers inject on *.weibo.com only; the s.weibo.com
+  // branch is the queue-only mode. Allow an explicit ?wbs=search override
+  // so the search branch stays testable in a local sandbox (iframe).
+  const IS_SEARCH = location.hostname === 's.weibo.com' ||
+    /(?:^|[?&])wbs=search(?:&|$)/.test(location.search);
   const IS_MAIN = !IS_SEARCH;
   const WEIBO_HOSTS = ['weibo.com', 'www.weibo.com', 's.weibo.com'];
 
@@ -115,6 +119,46 @@
       return Array.isArray(arr) ? arr.filter(x => typeof x === 'string' && /^\d{5,12}$/.test(x)) : [];
     } catch { return []; }
   }
+  // Nick/custom targets have no stable uid until resolved on click, so
+  // keep a durable target -> uid map in the same storage: search-page
+  // refreshes can then hide queued users behind /n/ or vanity links, and
+  // a failed lookup can be queued as a pending target and resolved again
+  // during the main-site sync.
+  const TARGET_KEY = 'wb_harrr_wfxyy_targets_v1';
+  function loadTargets() {
+    try {
+      const raw = typeof GM_getValue === 'function'
+        ? GM_getValue(TARGET_KEY, '')
+        : (localStorage.getItem(TARGET_KEY) || '');
+      const obj = raw ? JSON.parse(raw) : {};
+      return (obj && typeof obj === 'object' && !Array.isArray(obj)) ? obj : {};
+    } catch { return {}; }
+  }
+  function saveTargets(obj) {
+    try {
+      const s = JSON.stringify(obj);
+      if (typeof GM_setValue === 'function') GM_setValue(TARGET_KEY, s);
+      else localStorage.setItem(TARGET_KEY, s);
+    } catch { /* storage unavailable */ }
+  }
+  function targetHasUid(target) {
+    const uid = loadTargets()[target];
+    return typeof uid === 'string' && /^\d{5,12}$/.test(uid) ? uid : '';
+  }
+  function targetRemember(target, uid) {
+    if (!target || !/^\d+$/.test(String(uid))) return;
+    const obj = loadTargets();
+    obj[String(target)] = String(uid);
+    saveTargets(obj);
+  }
+  function targetForgetByUid(uid) {
+    const obj = loadTargets();
+    let changed = false;
+    for (const k of Object.keys(obj)) {
+      if (obj[k] === String(uid)) { delete obj[k]; changed = true; }
+    }
+    if (changed) saveTargets(obj);
+  }
   function saveQueue(arr) {
     try {
       const s = JSON.stringify(arr);
@@ -131,6 +175,12 @@
   }
   function queueRemove(uid) {
     saveQueue(loadQueue().filter(x => x !== String(uid)));
+    targetForgetByUid(uid);
+  }
+  function ownPendingTarget(target) {
+    if (!target || !(target.startsWith("nick:") || target.startsWith("custom:"))) return false;
+    if (targetHasUid(target)) return false;
+    return Object.prototype.hasOwnProperty.call(loadTargets(), target);
   }
 
   function toast(msg, ms = 2600) {
@@ -331,15 +381,20 @@
 
   function fetchProfileViaGM(url) {
     if (typeof GM_xmlhttpRequest !== "function") return Promise.resolve(null);
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
         method: "GET",
         url: url,
         headers: { "Accept": "application/json", "x-requested-with": "XMLHttpRequest" },
         onload: (res) => {
-          try { resolve(JSON.parse(res.responseText)); } catch { resolve(null); }
+          if (res.status < 200 || res.status >= 300) {
+            reject(new Error("Unexpected HTTP status " + res.status));
+            return;
+          }
+          try { resolve(JSON.parse(res.responseText)); }
+          catch (e) { reject(e); }
         },
-        onerror: () => resolve(null)
+        onerror: () => reject(new Error("XHR network error"))
       });
     });
   }
@@ -390,13 +445,40 @@
   async function syncQueue() {
     if (!IS_MAIN) return;
     const pending = loadQueue();
-    if (!pending.length) return;
+    const pendingTargets = Object.keys(loadTargets())
+      .filter(t => (t.startsWith("nick:") || t.startsWith("custom:")) && !targetHasUid(t));
+    if (!pending.length && !pendingTargets.length) return;
     const me = getMyUid();
     let ok = 0, fail = 0;
     for (const uid of pending) {
       if (me && uid === me) { queueRemove(uid); continue; }
       try {
         if (await tryBlockUid(uid)) { queueRemove(uid); ok++; } else { fail++; }
+      } catch { fail++; }
+      await new Promise(r => setTimeout(r, 250));
+    }
+    // Targets whose lookup failed on the search page have no uid yet;
+    // resolve them here so the main-site sync still fulfils the click.
+    for (const target of pendingTargets) {
+      const isNick = target.startsWith("nick:");
+      const name = target.slice(isNick ? 5 : 7);
+      let uid = "";
+      try {
+        uid = isNick ? await resolveNickName(name) : await resolveCustomName(name);
+      } catch { uid = ""; }
+      if (!uid) { fail++; continue; }
+      uid = String(uid);
+      if (me && uid === me) {
+        const obj = loadTargets(); delete obj[target]; saveTargets(obj);
+        continue;
+      }
+      targetRemember(target, uid);
+      try {
+        if (await tryBlockUid(uid)) {
+          queueRemove(uid);
+          const obj = loadTargets(); delete obj[target]; saveTargets(obj);
+          ok++;
+        } else { fail++; }
       } catch { fail++; }
       await new Promise(r => setTimeout(r, 250));
     }
@@ -488,21 +570,36 @@
   async function handleClick(target, a, btn) {
     let uid = target;
     if (target.startsWith("nick:") || target.startsWith("custom:")) {
-      const isNick = target.startsWith("nick:");
-      const name = target.slice(isNick ? 5 : 7);
-      setButtonState(btn, "解析中...", "loading");
-      try {
-        uid = isNick ? await resolveNickName(name) : await resolveCustomName(name);
-      } catch (err) {
-        console.error("[weibo-block] Resolution failed:", err);
-        setButtonState(btn, "出错", "error");
-        return;
+      const known = targetHasUid(target);
+      if (known) {
+        uid = known;
+      } else {
+        const isNick = target.startsWith("nick:");
+        const name = target.slice(isNick ? 5 : 7);
+        setButtonState(btn, "解析中...", "loading");
+        try {
+          uid = isNick ? await resolveNickName(name) : await resolveCustomName(name);
+        } catch (err) {
+          console.error("[weibo-block] Resolution failed:", err);
+          if (IS_SEARCH) {
+            // A failed lookup must not lose the search-page click: queue
+            // the unresolved target so the main-site sync retries it.
+            const obj = loadTargets(); obj[target] = ""; saveTargets(obj);
+            removeCardFor(a);
+            const label = (btn.getAttribute('aria-label') || '').replace('拉黑用户 ', '') || name;
+            toast(`已拉黑 ${label}（已记录，回微博主页自动生效）`);
+            return;
+          }
+          setButtonState(btn, "出错", "error");
+          return;
+        }
+        if (!uid) {
+          setButtonState(btn, isNick ? "用户不存在" : "获取UID失败", "error");
+          return;
+        }
+        uid = String(uid);
+        targetRemember(target, uid);
       }
-      if (!uid) {
-        setButtonState(btn, isNick ? "用户不存在" : "获取UID失败", "error");
-        return;
-      }
-      uid = String(uid);
     }
 
     const nowMyUid = getMyUid();
@@ -562,6 +659,7 @@
       else if (target.startsWith("nick:") && nickToUid.has(target.slice(5))) {
         knownUid = nickToUid.get(target.slice(5));
       }
+      if (!knownUid) knownUid = targetHasUid(target);
       if (currentMyUid && knownUid && knownUid === currentMyUid) {
         a.setAttribute("data-block-added", "true");
         return;
@@ -577,7 +675,7 @@
         return;
       }
 
-      if (IS_SEARCH && knownUid && queueHas(knownUid)) {
+      if (IS_SEARCH && ((knownUid && queueHas(knownUid)) || ownPendingTarget(target))) {
         removeCardFor(a);
         a.setAttribute("data-block-added", "true");
         return;

@@ -49,7 +49,8 @@
   // Creates a fresh iframe with the stub API + helpers installed, loads the
   // selected userscript inside it, and returns { win, doc, api } where api is
   // the test-facing surface (addCard, btnOf, clickBtn, apiCalls, setMode).
-  async function createSandbox(mode) {
+  async function createSandbox(mode, opts) {
+    const searchMode = !!(opts && opts.searchMode);
     const iframe = document.createElement("iframe");
     iframe.id = "sandbox-" + Date.now() + "-" + Math.random().toString(36).slice(2);
     iframe.style.cssText = "width:900px;height:200px;border:1px solid #ccc;display:block;margin-bottom:6px;";
@@ -133,7 +134,12 @@
     // Script reads uid from body dataset (works without $CONFIG).
     doc.body.dataset.uid = MY_UID;
 
-    // Load + eval the userscript inside the iframe realm.
+    // Load + eval the userscript inside the iframe realm. Search-mode
+    // tests first rewrite the sandbox URL to ?wbs=search so the script's
+    // IS_SEARCH override fires on localhost.
+    if (searchMode) {
+      try { win.history.replaceState(null, "", win.location.pathname + "?wbs=search"); } catch { /* same-origin in harness */ }
+    }
     const res = await nativeFetch(SCRIPTS[mode] + "?t=" + Date.now(), { cache: "no-store" });
     const src = await res.text();
     win.eval(src);
@@ -189,6 +195,13 @@
         try { return JSON.parse(win.GM_getValue(QUEUE_KEY, "") || "[]"); } catch { return ["<unparsable>"]; }
       },
       setQueue(arr) { win.GM_setValue(QUEUE_KEY, JSON.stringify(arr)); },
+      targets() {
+        try { return JSON.parse(win.GM_getValue("wb_harrr_wfxyy_targets_v1", "") || "{}"); } catch { return { "<unparsable>": 1 }; }
+      },
+      setTarget(target, uid) {
+        const obj = this.targets(); obj[target] = uid;
+        win.GM_setValue("wb_harrr_wfxyy_targets_v1", JSON.stringify(obj));
+      },
       async settle(ms) { await wait(ms); },
     };
     return api;
@@ -199,11 +212,11 @@
     if (iframe && iframe.parentNode) iframe.parentNode.removeChild(iframe);
   }
 
-  async function test(name, fn) {
+  async function test(name, fn, opts) {
     const mode = currentSourceMode();
     let api = null;
     try {
-      api = await createSandbox(mode);
+      api = await createSandbox(mode, opts);
       await fn(api);
       results.push({ name, pass: true, error: null });
     } catch (e) {
@@ -459,6 +472,26 @@
     });
   };
 
+  // ---------------------------------------------------------------- Seam E
+
+  const seamE = async () => {
+    await test("E1 · nick 目标已入队后刷新仍隐藏卡片(持久目标映射)", async (t) => {
+      t.setTarget("nick:唐不闻", "1800591743");
+      t.setQueue(["1800591743"]);
+      t.addCard("e1", '<a href="' + t.nickUrl("唐不闻") + '">@唐不闻</a>');
+      await t.settle(120);
+      assert(!t.doc.querySelector("#e1 a"), "已入队 nick 目标刷新后整卡应被隐藏");
+    }, { searchMode: true });
+
+    await test("E2 · custom 目标已入队后刷新仍隐藏卡片(持久目标映射)", async (t) => {
+      t.setTarget("custom:光头风月", "1652802802");
+      t.setQueue(["1652802802"]);
+      t.addCard("e2", '<div class="card"><div class="info"><a class="name" href="' + t.origin + '/光头风月">光头风月</a></div></div>');
+      await t.settle(120);
+      assert(!t.doc.querySelector("#e2 a"), "已入队 custom 目标刷新后整卡应被隐藏");
+    }, { searchMode: true });
+  };
+
   // ---------------------------------------------------------------- Seam D
 
   const seamD = async () => {
@@ -500,6 +533,7 @@
       await seamB();
       await seamC();
       await seamD();
+      await seamE();
     } finally {
       document.getElementById("host").innerHTML = "";
       runBtn.disabled = false;
