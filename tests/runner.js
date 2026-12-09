@@ -455,7 +455,7 @@
 
     await test("C7 · custom: 解析到自己 \u2192 自己,不入队不发拉黑", async (t) => {
       t.removeBodyUid();
-      t.addCard("c7", '<a href="' + t.origin + '/我自己昵称">我自己</a>');
+      t.addCard("c7", '<div class="card"><div class="info"><a class="name" href="' + t.origin + '/我自己昵称">我自己</a></div></div>');
       await t.settle(80);
       assert(t.btnOf("c7"), "custom 链接应先注入按钮,点击时再复查");
       t.setBodyUid();

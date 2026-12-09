@@ -430,6 +430,8 @@
 
     let pathname = "";
     try { pathname = new URL(a.href).pathname; } catch { pathname = ""; }
+    // URL pathname is percent-encoded; decode so CJK vanity paths can match.
+    const decodedPath = safeDecodeNick(pathname) || pathname;
     let m;
     if ((m = pathname.match(/^\/u\/(\d{6,12})(?:\/|$)/))) return m[1];
     if ((m = pathname.match(/^\/p\/100505(\d{6,12})/))) return m[1];
@@ -438,8 +440,8 @@
       const nick = safeDecodeNick(m[1].replace(/\/$/, ""));
       return nick ? "nick:" + nick : "";
     }
-    if ((m = pathname.match(/^\/(\d{6,12})\/?$/))) return m[1];
-    if ((m = pathname.match(/^\/([A-Za-z0-9_\u4e00-\u9fa5-]+)\/?$/)) &&
+    if ((m = decodedPath.match(/^\/(\d{6,12})\/?$/))) return m[1];
+    if ((m = decodedPath.match(/^\/([A-Za-z0-9_\u4e00-\u9fa5-]+)\/?$/)) &&
         !RESERVED_PATHS.includes(m[1])) {
       return "custom:" + m[1];
     }
